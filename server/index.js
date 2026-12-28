@@ -1,7 +1,7 @@
 const { Server } = require("socket.io");
 
 const io = new Server(Number(process.env.PORT || 8000), {
-  cors: { origin: process.env.CLIENT_ORIGIN || "http://localhost:3000" },
+  cors: { origin: process.env.CLIENT_ORIGIN || ["http://localhost:3000", "http://localhost:3002"] },
 });
 
 io.on("connection", socket => {
@@ -42,6 +42,14 @@ io.on("connection", socket => {
   relay("peer:ice-candidate", "peer:ice-candidate", "candidate");
   relay("peer:nego:needed", "peer:nego:needed", "offer");
   relay("peer:nego:done", "peer:nego:final", "ans");
+
+  socket.on("room:leave", () => {
+    if (!socket.data.channel) return;
+    socket.to(socket.data.channel).emit("user:left", { id: socket.id });
+    socket.leave(socket.data.channel);
+    socket.data.channel = null;
+    socket.data.email = null;
+  });
 
   socket.on("disconnecting", () => {
     if (socket.data.channel) socket.to(socket.data.channel).emit("user:left", { id: socket.id });
