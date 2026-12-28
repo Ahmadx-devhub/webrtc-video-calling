@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useSocket } from "../context/SocketProvider";
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import peer from "../service/peer";
 
 const RoomPage = () => {
@@ -12,22 +12,50 @@ const RoomPage = () => {
   const [myStream, setMyStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
 
+  const [mediaError, setMediaError] = useState("");
+  const [muted, setMuted] = useState(false);
+  const [cameraOff, setCameraOff] = useState(false);
+  const navigate = useNavigate();
+  const media = useRef(null);
+  const pendingMedia = useRef(null);
+
   useEffect(() => {
-    const getMedia = async () => {
+    let cancelled = false;
+    const request = async () => {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: true,
-        });
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+        if (cancelled) {
+          stream.getTracks().forEach(track => track.stop());
+          return null;
+        }
+        media.current = stream;
         setMyStream(stream);
-      } catch (err) {
-        console.error("Error accessing camera:", err);
-        alert("Camera/Microphone not available. Close other tabs using the camera.");
+        return stream;
+      } catch {
+        if (!cancelled) setMediaError("Allow camera and microphone access, then rejoin the room.");
+        return null;
       }
     };
-    getMedia();
+    const pending = request();
+    pendingMedia.current = pending;
+    return () => {
+      cancelled = true;
+      media.current?.getTracks().forEach(track => track.stop());
+      media.current = null;
+      pendingMedia.current = null;
+      peer.peer.close();
+      peer.createPeer();
+    };
   }, []);
 
+  function toggle(kind) {
+    if (!myStream) return;
+    const disabled = kind === "audio" ? muted : cameraOff;
+    myStream.getTracks().filter(track => track.kind === kind)
+      .forEach(track => { track.enabled = disabled; });
+    if (kind === "audio") setMuted(!muted);
+    else setCameraOff(!cameraOff);
+  }
 
   const sendStreams = useCallback((stream = myStream) => {
     if (!stream) return;
@@ -62,8 +90,7 @@ const RoomPage = () => {
     };
   }, [remoteSocketId, socket]);
 
-  const handleUserJoined = useCallback(({ email, id }) => {
-    console.log("User joined:", email);
+  const handleUserJoined = useCallback(({ id }) => {
     setRemoteSocketId(id);
   }, []);
 
@@ -84,11 +111,8 @@ const RoomPage = () => {
       console.log("Incoming call");
       setRemoteSocketId(from);
 
-      const stream = myStream || (await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: true,
-      }));
-      setMyStream(stream);
+      const stream = myStream || await pendingMedia.current;
+      if (!stream || stream !== media.current) return;
       sendStreams(stream);
 
       const answer = await peer.getAnswer(offer);
@@ -114,18 +138,26 @@ const RoomPage = () => {
 
 
   useEffect(() => {
+    function handleLeft({ id }) {
+      if (id === remoteSocketId) {
+        setRemoteSocketId(null);
+        setRemoteStream(null);
+      }
+    }
+    socket.on("user:left", handleLeft);
     socket.on("user:joined", handleUserJoined);
     socket.on("incoming:call", handleIncomingCall);
     socket.on("call:accepted", handleCallAccepted);
     socket.on("peer:ice-candidate", handleIceCandidate);
 
     return () => {
+      socket.off("user:left", handleLeft);
       socket.off("user:joined", handleUserJoined);
       socket.off("incoming:call", handleIncomingCall);
       socket.off("call:accepted", handleCallAccepted);
       socket.off("peer:ice-candidate", handleIceCandidate);
     };
-  }, [socket, handleUserJoined, handleIncomingCall, handleCallAccepted, handleIceCandidate]);
+  }, [socket, remoteSocketId, handleUserJoined, handleIncomingCall, handleCallAccepted, handleIceCandidate]);
 
   return (
     <main className="room-page">
@@ -137,17 +169,21 @@ const RoomPage = () => {
             <p className="room-subtitle">Your private conversation space.</p>
           </div>
           <p className={`connection-status${remoteSocketId ? "" : " offline"}`}>
-            {remoteSocketId ? "Connected" : "Waiting for someone"}
+            {remoteStream ? "Connected" : remoteSocketId ? "Ready to call" : "Waiting for someone"}
           </p>
         </header>
 
-        {remoteSocketId && (
-          <div className="room-actions">
-            <button className="call-button" onClick={handleCallUser}>
-              Start call
-            </button>
-          </div>
-        )}
+        {mediaError && <p role="alert">{mediaError}</p>}
+        <div className="room-actions" style={{ flexWrap: "wrap", gap: "10px" }}>
+          {remoteSocketId && <button className="call-button" disabled={!myStream} onClick={handleCallUser}>Start call</button>}
+          <button className="call-button" disabled={!myStream} aria-pressed={muted} onClick={() => toggle("audio")}>
+            {muted ? "Unmute" : "Mute"}
+          </button>
+          <button className="call-button" disabled={!myStream} aria-pressed={cameraOff} onClick={() => toggle("video")}>
+            {cameraOff ? "Camera on" : "Camera off"}
+          </button>
+          <button className="call-button" onClick={() => navigate("/", { replace: true })}>Leave</button>
+        </div>
 
         <div className="video-grid">
         {myStream && (
