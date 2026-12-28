@@ -1,49 +1,49 @@
 const { Server } = require("socket.io");
 
-const io = new Server(8000, {
-  cors: true,
+const io = new Server(Number(process.env.PORT || 8000), {
+  cors: { origin: process.env.CLIENT_ORIGIN || "http://localhost:3000" },
 });
 
-const emailToSocketIdMap = new Map();
-const socketidToEmailMap = new Map();
-
-io.on("connection", (socket) => {
-  console.log(`Socket Connected`, socket.id);
-  socket.on("room:join", async (data) => {
-    const { email, room } = data;
-    emailToSocketIdMap.set(email, socket.id);
-    socketidToEmailMap.set(socket.id, email);
-
-    const existingUsers = await io.in(room).fetchSockets();
-    socket.join(room);
-
-    const users = existingUsers.map((user) => ({
-      id: user.id,
-      email: socketidToEmailMap.get(user.id),
-    }));
-    socket.to(room).emit("user:joined", { email, id: socket.id });
-    io.to(socket.id).emit("room:join", { ...data, users });
+io.on("connection", socket => {
+  socket.on("room:join", data => {
+    const email = typeof data?.email === "string" ? data.email.trim() : "";
+    const room = typeof data?.room === "string" ? data.room.trim() : "";
+    if (!email || email.length > 254 || !room || room.length > 100) {
+      socket.emit("room:error", "Enter your email and a room name.");
+      return;
+    }
+    const channel = "room:" + room;
+    if (socket.data.channel && socket.data.channel !== channel) {
+      socket.to(socket.data.channel).emit("user:left", { id: socket.id });
+      socket.leave(socket.data.channel);
+    }
+    const users = [];
+    for (const id of io.sockets.adapter.rooms.get(channel) || []) {
+      const peer = io.sockets.sockets.get(id);
+      if (peer && id !== socket.id) users.push({ id, email: peer.data.email });
+    }
+    socket.data.channel = channel;
+    socket.data.email = email;
+    socket.join(channel);
+    socket.to(channel).emit("user:joined", { email, id: socket.id });
+    socket.emit("room:join", { email, room, users });
   });
 
-  socket.on("user:call", ({ to, offer }) => {
-    io.to(to).emit("incoming:call", { from: socket.id, offer });
-  });
+  function relay(event, targetEvent, field) {
+    socket.on(event, data => {
+      const peer = io.sockets.sockets.get(data?.to);
+      if (!peer || peer === socket || !socket.data.channel ||
+          peer.data.channel !== socket.data.channel || !data[field]) return;
+      peer.emit(targetEvent, { from: socket.id, [field]: data[field] });
+    });
+  }
+  relay("user:call", "incoming:call", "offer");
+  relay("call:accepted", "call:accepted", "ans");
+  relay("peer:ice-candidate", "peer:ice-candidate", "candidate");
+  relay("peer:nego:needed", "peer:nego:needed", "offer");
+  relay("peer:nego:done", "peer:nego:final", "ans");
 
-  socket.on("call:accepted", ({ to, ans }) => {
-    io.to(to).emit("call:accepted", { from: socket.id, ans });
-  });
-
-  socket.on("peer:ice-candidate", ({ to, candidate }) => {
-    io.to(to).emit("peer:ice-candidate", { from: socket.id, candidate });
-  });
-
-  socket.on("peer:nego:needed", ({ to, offer }) => {
-    console.log("peer:nego:needed", offer);
-    io.to(to).emit("peer:nego:needed", { from: socket.id, offer });
-  });
-
-  socket.on("peer:nego:done", ({ to, ans }) => {
-    console.log("peer:nego:done", ans);
-    io.to(to).emit("peer:nego:final", { from: socket.id, ans });
+  socket.on("disconnecting", () => {
+    if (socket.data.channel) socket.to(socket.data.channel).emit("user:left", { id: socket.id });
   });
 });
